@@ -257,6 +257,35 @@ function thumb(src, size = 160) {
 const myName = () => (T.profile && T.profile.name) || "Voyageur";
 const mySlot = data => { const p = (data.participants || []).find(p => T.profile && p.profileId === T.profile.id); return p ? p.id : (data.participants || [])[0]?.id ?? 0; };
 
+/* ---------- Envoi des photos par paquets ----------
+   Une écriture Firebase est limitée à 10 Mo : un gros lot de photos envoyé d'un coup échouait
+   et bloquait toutes les modifications suivantes. Une photo dont le paquet échoue reste « à envoyer »
+   et repartira à la prochaine synchronisation, sans retenir le reste du voyage. */
+async function sendPhotos(ref, c, ops) {
+  if (!ops.length) return 0;
+  let order = photoList(c).length, batch = [], size = 0, failed = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const list = batch; batch = []; size = 0;
+    const wb = db.batch();
+    for (const [pr, val] of list) val ? wb.set(pr, val) : wb.delete(pr);
+    try {
+      await withTimeout(wb.commit(), 60000);
+      for (const [pr, val] of list) val ? c.photos.set(pr.id, val) : c.photos.delete(pr.id);
+    } catch (e) { failed += list.length; console.warn("[partage] photos", e); }
+  };
+  for (const op of ops) {
+    const isCover = op.field === "cover", key = isCover ? COVER : String(op.id), pr = ref.collection("photos").doc(key);
+    const val = op.after ? { value: isCover ? op.after : { ...op.after, _order: c.photos.get(key)?.value?._order ?? order++ } } : null;
+    const len = val ? JSON.stringify(val).length : 100;
+    if (len > 1000000) { failed++; continue; }   // photo trop lourde pour Firebase (plus de 1 Mo)
+    if (batch.length && (size + len > 4000000 || batch.length >= 100)) await flush();
+    batch.push([pr, val]); size += len;
+  }
+  await flush();
+  return failed;
+}
+
 /* ---------- Les routes du service ---------- */
 async function collabBackend(path, method = "GET", payload) {
   const [route, query = ""] = path.split("?");
@@ -323,7 +352,15 @@ async function collabBackend(path, method = "GET", payload) {
         const deleted = { ...(d.deleted || {}) };
         const isGone = (col, id) => (deleted[col] || []).includes(String(id));
         const exists = (col, id) => col === "photos" ? c.photos.has(String(id)) : (before[col] || []).some(x => String(x.id) === String(id));
+        // Déjà en ligne (envoi précédent interrompu) : rien à refaire, pas de doublon dans l'historique
+        const current = op => {
+          if (op.field === "cover") return c.photos.get(COVER)?.value ?? null;
+          if (op.field) return before[op.field] ?? null;
+          if (op.collection === "photos") { const v = c.photos.get(String(op.id))?.value; if (!v) return null; const { _order, ...rest } = v; return rest; }
+          return (before[op.collection] || []).find(x => String(x.id) === String(op.id)) ?? null;
+        };
         const kept = ops.filter(op => {
+          if (stableJSON(current(op)) === stableJSON(op.after ?? null)) return false;
           if (op.field === "cover") return !!op.after;      // jamais d'effacement de la couverture
           if (op.field) return true;
           if (op.after === null) return true;
@@ -336,22 +373,16 @@ async function collabBackend(path, method = "GET", payload) {
         photoOps.length = 0; photoOps.push(...keptPhotos);
         const next = applyOps(before, keptData), version = (d.version || 0) + 1;
         const entries = describeOps(before, kept);
+        if (!kept.length) { result = { d }; return; }
         tx.update(ref, { data: next, version, deleted, updatedAt: FV.serverTimestamp() });
-        const order = photoList(c).length;
-        photoOps.forEach((op, i) => {
-          if (op.field === "cover") { const pr = ref.collection("photos").doc(COVER); op.after ? tx.set(pr, { value: op.after }) : tx.delete(pr); }
-          else { const pr = ref.collection("photos").doc(String(op.id)); op.after ? tx.set(pr, { value: { ...op.after, _order: c.photos.get(String(op.id))?.value?._order ?? order + i } }) : tx.delete(pr); }
-        });
+        // Les photos partent après, par petits paquets : un gros envoi de photos ne bloque plus le reste
         if (entries.length) tx.set(ref.collection("history").doc(), { actor: me.uid, name: myName(), version, at: FV.serverTimestamp(), t: Date.now(), entries, lines: entries.map(e => e.title) });
         result = { d: { ...d, data: next, version } };
       }));
       // Mise à jour immédiate du cache (le direct confirmera)
       c.doc = result.d;
-      for (const op of photoOps) {
-        if (op.field === "cover") { if (op.after) c.photos.set(COVER, { value: op.after }); else c.photos.delete(COVER); }
-        else if (op.after) c.photos.set(String(op.id), { value: { ...op.after, _order: c.photos.get(String(op.id))?.value?._order ?? c.photos.size } });
-        else c.photos.delete(String(op.id));
-      }
+      // Photos pas toutes envoyées : le voyage reste « à synchroniser » sur ce téléphone et on réessaiera
+      if (await sendPhotos(ref, c, photoOps)) throw fail("Photos en attente d’envoi", 503);
       return remoteOf(id);
     }
     if (parts.length === 2 && method === "DELETE") {
